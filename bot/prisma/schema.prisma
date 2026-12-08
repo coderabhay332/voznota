@@ -66,6 +66,7 @@ model CalendarEvent {
   endTime           DateTime
   autoJoin          Boolean  @default(false)
   attendeeEmails    String[]
+  lgpdNoticeSentAt  DateTime?
   createdAt         DateTime @default(now())
 
   @@unique([userId, calendarMeetingId])

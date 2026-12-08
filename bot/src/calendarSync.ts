@@ -77,10 +77,10 @@ export async function listUpcomingMeetings(
 
 /**
  * Agenda a entrada do bot 2 minutos antes de cada reunião com autoJoin=true.
- * Se passar `accessToken` e o usuário tiver lgpdConsentEmails ativo, os
- * participantes recebem o aviso de gravação por e-mail antes da entrada (LGPD).
+ * Não guarda tokens do Google: o aviso LGPD é enviado na sincronização (syncCalendar),
+ * e os timers são recriados do banco quando o lançador reinicia (restoreAutoJoinTimers).
  */
-export function scheduleAutoJoin(events: CalendarEvent[], accessToken?: string): void {
+export function scheduleAutoJoin(events: CalendarEvent[]): void {
   const now = Date.now();
   for (const ev of events) {
     if (!ev.autoJoin || ev.endTime.getTime() <= now) continue;
@@ -93,11 +93,7 @@ export function scheduleAutoJoin(events: CalendarEvent[], accessToken?: string):
       try {
         const settings = await storage.getUserSettings(ev.userId);
         if (settings.autoStartType === "off") return; // desativado depois do agendamento
-        if (accessToken && settings.lgpdConsentEmails) {
-          await notifyAttendees(accessToken, ev).catch((err) =>
-            console.error("[Calendar] Falha ao enviar aviso LGPD:", err)
-          );
-        }
+        if (await storage.hasActiveSession(ev.userId, ev.confUrl)) return; // já iniciada manualmente
         const meetingId = await startBotSession({
           confUrl: ev.confUrl,
           userId: ev.userId,
@@ -111,6 +107,18 @@ export function scheduleAutoJoin(events: CalendarEvent[], accessToken?: string):
     timer.unref();
     timers.set(key, timer);
   }
+}
+
+/** Recria os timers de entrada automática a partir do banco (timers em memória somem ao reiniciar). */
+export async function restoreAutoJoinTimers(): Promise<void> {
+  const events = await storage.getAutoJoinEvents();
+  const active: CalendarEvent[] = [];
+  for (const ev of events) {
+    const settings = await storage.getUserSettings(ev.userId);
+    if (settings.autoStartType !== "off") active.push(ev);
+  }
+  scheduleAutoJoin(active);
+  console.log(`[Calendar] ${active.length} entrada(s) automática(s) reagendada(s)`);
 }
 
 const encodeHeader = (s: string) =>
@@ -167,6 +175,20 @@ export async function syncCalendar(userId: string, accessToken: string): Promise
   const events = (await storage.getUpcomingMeetings(userId)).filter((e) =>
     ids.has(e.calendarMeetingId)
   );
-  if (settings.autoStartType !== "off") scheduleAutoJoin(events, accessToken);
+  if (settings.autoStartType !== "off") {
+    scheduleAutoJoin(events);
+    // Aviso LGPD antecipado, uma vez por evento, enquanto o token do Google está válido.
+    if (settings.lgpdConsentEmails) {
+      for (const ev of events) {
+        if (!ev.autoJoin || ev.lgpdNoticeSentAt) continue;
+        try {
+          await notifyAttendees(accessToken, ev);
+          await storage.markLgpdNoticeSent(ev.userId, ev.calendarMeetingId);
+        } catch (err) {
+          console.error(`[Calendar] Falha ao enviar aviso LGPD de "${ev.title}":`, err);
+        }
+      }
+    }
+  }
   return events;
 }

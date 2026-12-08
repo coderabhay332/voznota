@@ -41,6 +41,7 @@ export interface CalendarEvent {
   endTime: Date;
   autoJoin: boolean;
   attendeeEmails: string[];
+  lgpdNoticeSentAt?: Date | null;
 }
 
 export interface UserSettings {
@@ -148,7 +149,8 @@ export async function getSummary(meetingId: string): Promise<MeetingSummary | nu
  * preservado para não sobrescrever a escolha do usuário.
  */
 export async function saveCalendarEvent(event: CalendarEvent): Promise<void> {
-  const { autoJoin, ...rest } = event;
+  // lgpdNoticeSentAt só é gravado por markLgpdNoticeSent.
+  const { autoJoin, lgpdNoticeSentAt: _notice, ...rest } = event;
   await prisma.calendarEvent.upsert({
     where: {
       userId_calendarMeetingId: {
@@ -176,6 +178,7 @@ export async function getUpcomingMeetings(userId: string): Promise<CalendarEvent
     endTime: r.endTime,
     autoJoin: r.autoJoin,
     attendeeEmails: r.attendeeEmails,
+    lgpdNoticeSentAt: r.lgpdNoticeSentAt,
   }));
 }
 
@@ -225,8 +228,43 @@ export async function getCalendarEvent(
         endTime: r.endTime,
         autoJoin: r.autoJoin,
         attendeeEmails: r.attendeeEmails,
+        lgpdNoticeSentAt: r.lgpdNoticeSentAt,
       }
     : null;
+}
+
+/** Eventos futuros marcados para entrada automática (de todos os usuários), p/ reagendar após reinício. */
+export async function getAutoJoinEvents(): Promise<CalendarEvent[]> {
+  const rows = await prisma.calendarEvent.findMany({
+    where: { autoJoin: true, endTime: { gte: new Date() } },
+    orderBy: { startTime: "asc" },
+  });
+  return rows.map((r) => ({
+    userId: r.userId,
+    calendarMeetingId: r.calendarMeetingId,
+    title: r.title,
+    confUrl: r.confUrl,
+    startTime: r.startTime,
+    endTime: r.endTime,
+    autoJoin: r.autoJoin,
+    attendeeEmails: r.attendeeEmails,
+    lgpdNoticeSentAt: r.lgpdNoticeSentAt,
+  }));
+}
+
+export async function markLgpdNoticeSent(userId: string, calendarMeetingId: string): Promise<void> {
+  await prisma.calendarEvent.update({
+    where: { userId_calendarMeetingId: { userId, calendarMeetingId } },
+    data: { lgpdNoticeSentAt: new Date() },
+  });
+}
+
+/** Já existe bot ativo nesta reunião para o usuário? Evita entrada duplicada. */
+export async function hasActiveSession(userId: string, confUrl: string): Promise<boolean> {
+  const n = await prisma.botSession.count({
+    where: { userId, confUrl, status: { in: ["pending", "joining", "in_meeting"] } },
+  });
+  return n > 0;
 }
 
 /** Objeto agregado (usado por transcribe.ts e runBot.ts). */
@@ -241,6 +279,9 @@ export const storage = {
   saveCalendarEvent,
   getUpcomingMeetings,
   getCalendarEvent,
+  getAutoJoinEvents,
+  markLgpdNoticeSent,
+  hasActiveSession,
   getUserSettings,
   saveUserSettings,
 };

@@ -20,10 +20,10 @@ export interface Summary {
   decisoes: string[];
 }
 
-/** "spk_0" -> "Speaker 1"; rótulos desconhecidos são mantidos. */
+/** "spk_0" -> "Falante 1"; rótulos desconhecidos são mantidos. */
 function speakerName(label: string): string {
   const m = /(\d+)$/.exec(label);
-  return m ? `Speaker ${Number(m[1]) + 1}` : `Speaker ${label}`;
+  return m ? `Falante ${Number(m[1]) + 1}` : `Falante ${label}`;
 }
 
 /** Monta linhas "Speaker X: texto", juntando falas consecutivas do mesmo falante. */
@@ -90,25 +90,32 @@ export async function generateSummary(
     throw new Error("Transcrição vazia: não há conteúdo para resumir");
   }
 
-  const response = await bedrock.send(
-    new InvokeModelCommand({
-      modelId: MODEL_ID,
-      contentType: "application/json",
-      accept: "application/json",
-      body: JSON.stringify({
-        anthropic_version: "bedrock-2023-05-31",
-        max_tokens: 4096,
-        temperature: 0.2,
-        messages: [
-          { role: "user", content: [{ type: "text", text: buildPrompt(transcript) }] },
-        ],
-      }),
-    })
-  );
+  const command = new InvokeModelCommand({
+    modelId: MODEL_ID,
+    contentType: "application/json",
+    accept: "application/json",
+    body: JSON.stringify({
+      anthropic_version: "bedrock-2023-05-31",
+      max_tokens: 4096,
+      temperature: 0.2,
+      messages: [{ role: "user", content: [{ type: "text", text: buildPrompt(transcript) }] }],
+    }),
+  });
 
-  const payload = JSON.parse(new TextDecoder().decode(response.body));
-  const text: string = payload?.content?.[0]?.text ?? "";
-  const summary = parseSummary(text);
+  // Throttling e respostas JSON malformadas são comuns: até 3 tentativas com espera crescente.
+  let summary: Summary | undefined;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await bedrock.send(command);
+      const payload = JSON.parse(new TextDecoder().decode(response.body));
+      summary = parseSummary(payload?.content?.[0]?.text ?? "");
+      break;
+    } catch (err) {
+      if (attempt >= 3) throw err;
+      console.warn(`[Summarize] Tentativa ${attempt} falhou, repetindo:`, String(err));
+      await new Promise((r) => setTimeout(r, 2000 * attempt));
+    }
+  }
 
   await storage.saveSummary(meetingId, {
     meetingId,

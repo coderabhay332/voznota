@@ -5,6 +5,7 @@
 import Docker from "dockerode";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { sessionToken } from "./botAuth.js";
 import { storage } from "./storage.js";
 
 const docker = new Docker({
@@ -46,6 +47,10 @@ export async function launchBot(
   }
   const wsUrl = process.env.BOT_AUDIO_WS_URL;
   if (!wsUrl) throw new Error("BOT_AUDIO_WS_URL não configurada");
+  const controlUrl = process.env.BOT_CONTROL_URL;
+  if (!controlUrl) throw new Error("BOT_CONTROL_URL não configurada");
+  const apiKey = process.env.BOT_LAUNCHER_API_KEY;
+  if (!apiKey) throw new Error("BOT_LAUNCHER_API_KEY não configurada");
 
   // Caminho do auth.json no HOST do Docker (o bind é resolvido pelo daemon).
   const hostAuthFile = path.resolve(
@@ -62,14 +67,18 @@ export async function launchBot(
       `BOT_AUDIO_WS_URL=${wsUrl}`,
       `AUTH_FILE=/app/auth.json`,
       `MEETING_LEN_MINUTES=${len}`,
-      // O bot atualiza o status da sessão diretamente no banco.
-      `DATABASE_URL=${process.env.DATABASE_URL ?? ""}`,
+      // O bot NÃO recebe credenciais do banco: reporta status ao lançador com um token só desta reunião.
+      `BOT_CONTROL_URL=${controlUrl}`,
+      `BOT_SESSION_TOKEN=${sessionToken(apiKey, meetingId)}`,
     ],
     HostConfig: {
       AutoRemove: true,
       Binds: [`${hostAuthFile}:/app/auth.json:ro`],
       ShmSize: 2 * 1024 * 1024 * 1024, // Chromium precisa de /dev/shm grande
       Memory: 2 * 1024 * 1024 * 1024,
+      PidsLimit: 512,
+      SecurityOpt: ["no-new-privileges:true"],
+      CapDrop: ["ALL"],
       NetworkMode: process.env.BOT_DOCKER_NETWORK || "bridge",
     },
     Labels: { "voznota.meeting_id": meetingId },

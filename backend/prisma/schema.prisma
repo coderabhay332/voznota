@@ -162,6 +162,7 @@ model CalendarEvent {
   endTime           DateTime
   autoJoin          Boolean  @default(false)
   attendeeEmails    String[]
+  lgpdNoticeSentAt  DateTime?
   createdAt         DateTime @default(now())
 
   @@unique([userId, calendarMeetingId])
@@ -332,4 +333,13 @@ model DismissedFeedCard {
 
   @@id([userId, cardId])
   @@map("dismissed_feed_cards")
+}
+
+// Tokens JWT invalidados por logout (jti). Linhas expiradas sao removidas na revogacao.
+model RevokedToken {
+  jti       String   @id
+  expiresAt DateTime
+
+  @@index([expiresAt])
+  @@map("revoked_tokens")
 }

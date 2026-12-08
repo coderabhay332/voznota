@@ -8,9 +8,11 @@ import "dotenv/config";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import express, { type NextFunction, type Request, type Response } from "express";
+import rateLimit from "express-rate-limit";
 import { WebSocketServer, type WebSocket } from "ws";
 import { isValidMeetUrl, startBotSession, stopBot } from "./launchBot.js";
-import { notifyAttendees, syncCalendar } from "./calendarSync.js";
+import { verifySessionToken } from "./botAuth.js";
+import { notifyAttendees, restoreAutoJoinTimers, syncCalendar } from "./calendarSync.js";
 import { storage, type AutoStartType } from "./storage.js";
 import { startTranscription } from "./transcribe.js";
 
@@ -24,7 +26,21 @@ if (!API_KEY) {
 }
 
 const app = express();
+// Atrás de proxy, defina TRUST_PROXY; o lançador normalmente fica só na rede interna.
+if (process.env.TRUST_PROXY) app.set("trust proxy", Number(process.env.TRUST_PROXY) || process.env.TRUST_PROXY);
+app.disable("x-powered-by");
 app.use(express.json({ limit: "100kb" }));
+
+const limiter = (limit: number) =>
+  rateLimit({
+    windowMs: 60_000,
+    limit,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    handler: (_req, res) => {
+      res.status(429).json({ error: "Muitas requisições" });
+    },
+  });
 
 function requireApiKey(req: Request, res: Response, next: NextFunction) {
   const given = Buffer.from(String(req.header("x-api-key") ?? ""));
@@ -45,7 +61,48 @@ app.get("/health", (_req, res) => {
   res.json({ ok: true });
 });
 
-app.use("/bot", requireApiKey);
+app.use("/bot", limiter(300), requireApiKey);
+
+// POST /internal/session/:meeting_id/status { status: "in_meeting" | "ended" | "error", error? }
+// Chamado pelo container do bot com o token da própria reunião (sem acesso ao banco).
+const BOT_REPORTABLE = ["in_meeting", "ended", "error"] as const;
+app.post(
+  "/internal/session/:meeting_id/status",
+  limiter(60),
+  asyncRoute(async (req, res) => {
+    const meetingId = String(req.params.meeting_id);
+    const token = /^Bearer (.+)$/.exec(req.header("authorization") ?? "")?.[1];
+    if (!verifySessionToken(API_KEY, meetingId, token)) {
+      res.status(401).json({ error: "Não autorizado" });
+      return;
+    }
+    const status = req.body?.status;
+    if (!BOT_REPORTABLE.includes(status)) {
+      res.status(400).json({ error: "status inválido" });
+      return;
+    }
+    const session = await storage.getBotSession(meetingId);
+    if (!session) {
+      res.status(404).json({ error: "Reunião não encontrada" });
+      return;
+    }
+    // Estados finais não regridem (ex.: /bot/stop já encerrou).
+    if (session.status === "ended" || session.status === "error") {
+      res.json({ status: session.status });
+      return;
+    }
+    const now = new Date();
+    if (status === "in_meeting") {
+      await storage.updateBotSession(meetingId, { status, joinedAt: now });
+    } else if (status === "ended") {
+      await storage.updateBotSession(meetingId, { status, endedAt: now });
+    } else {
+      const msg = typeof req.body?.error === "string" ? req.body.error.slice(0, 500) : "Erro no bot";
+      await storage.updateBotSession(meetingId, { status, error: msg, endedAt: now });
+    }
+    res.json({ status });
+  })
+);
 
 // POST /bot/start { conf_url, calendar_meeting_id?, user_id?, meeting_len?, access_token? }
 app.post(
@@ -249,7 +306,10 @@ server.on("upgrade", async (req, socket, head) => {
     };
     if (url.pathname !== "/bot-audio") return reject(404, "Not Found");
 
-    // Só aceita áudio de sessões ativas criadas pelo lançador.
+    // Só aceita áudio com o token da reunião, em sessões ativas criadas pelo lançador.
+    if (!verifySessionToken(API_KEY, meetingId, url.searchParams.get("token"))) {
+      return reject(401, "Unauthorized");
+    }
     const session = meetingId ? await storage.getBotSession(meetingId) : null;
     if (!session || session.status === "ended" || session.status === "error") {
       return reject(403, "Forbidden");
@@ -264,6 +324,7 @@ server.on("upgrade", async (req, socket, head) => {
 
 server.listen(PORT, () => {
   console.log(`[Server] Lançador VozNota ouvindo na porta ${PORT}`);
+  restoreAutoJoinTimers().catch((err) => console.error("[Server] Falha ao reagendar entradas automáticas:", err));
 });
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {

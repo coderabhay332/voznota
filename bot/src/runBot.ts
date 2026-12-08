@@ -17,11 +17,7 @@
 import { chromium } from "playwright-extra";
 import type { Page } from "playwright";
 import StealthPlugin from "puppeteer-extra-plugin-stealth";
-import * as fs from "fs";
-import * as path from "path";
 import WebSocket from "ws";
-import { storage } from "./storage.js";
-import { startTranscription } from "./transcribe.js";
 
 // Apply stealth plugin — masks navigator.webdriver, hides headless signals
 // Same technique used by OtterPilot (discovered via APK RE)
@@ -30,6 +26,8 @@ chromium.use(StealthPlugin());
 const MEETING_URL = process.env.MEETING_URL!;
 const MEETING_ID = process.env.MEETING_ID!;
 const BOT_AUDIO_WS_URL = process.env.BOT_AUDIO_WS_URL!; // wss://api.voznota.com.br/bot-audio
+const BOT_CONTROL_URL = process.env.BOT_CONTROL_URL!; // URL interna do lançador
+const BOT_SESSION_TOKEN = process.env.BOT_SESSION_TOKEN!; // credencial só desta reunião
 const AUTH_FILE = process.env.AUTH_FILE || "/app/auth.json";
 const BOT_DISPLAY_NAME = "VozNota"; // shown in Meet participant list
 const MAX_MEETING_DURATION_MS =
@@ -54,7 +52,31 @@ const SELECTORS = {
   rejectedBanner: 'text="Your request to join was denied"',
 };
 
+/** Reporta o status ao lançador (o container não tem acesso ao banco). Tenta 3 vezes. */
+async function reportStatus(status: "in_meeting" | "ended" | "error", error?: string): Promise<void> {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch(`${BOT_CONTROL_URL}/internal/session/${MEETING_ID}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${BOT_SESSION_TOKEN}` },
+        body: JSON.stringify({ status, error }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (res.ok) return;
+      console.error(`[VozNota Bot] Status ${status} recusado (HTTP ${res.status})`);
+      if (res.status < 500) return; // 4xx não melhora com repetição
+    } catch (err) {
+      console.error(`[VozNota Bot] Falha ao reportar ${status} (tentativa ${attempt}):`, String(err));
+    }
+    await new Promise((r) => setTimeout(r, 1000 * attempt));
+  }
+}
+
 export async function runBot() {
+  for (const [name, v] of [["MEETING_URL", MEETING_URL], ["MEETING_ID", MEETING_ID], ["BOT_AUDIO_WS_URL", BOT_AUDIO_WS_URL], ["BOT_CONTROL_URL", BOT_CONTROL_URL], ["BOT_SESSION_TOKEN", BOT_SESSION_TOKEN]]) {
+    if (!v) throw new Error(`Variável de ambiente ${name} ausente`);
+  }
+
   console.log(`[VozNota Bot] Starting for meeting: ${MEETING_URL}`);
 
   // Launch headless Chromium
@@ -92,13 +114,19 @@ export async function runBot() {
 
   const page = await context.newPage();
 
+  // docker stop envia SIGTERM; como PID 1 o Node o ignora sem handler (espera o SIGKILL após 5 s).
+  process.on("SIGTERM", () => {
+    browser.close().finally(() => process.exit(0));
+  });
+
   try {
     await joinMeeting(page, MEETING_URL);
-    await captureAudio(page, MEETING_ID, BOT_AUDIO_WS_URL);
+    await captureAudio(page, MEETING_ID, BOT_AUDIO_WS_URL, BOT_SESSION_TOKEN);
     await waitForMeetingEnd(page);
+    await reportStatus("ended");
   } catch (err) {
     console.error("[VozNota Bot] Error:", err);
-    await storage.updateBotSession(MEETING_ID, { status: "error", error: String(err) });
+    await reportStatus("error", String(err));
   } finally {
     await browser.close();
     console.log("[VozNota Bot] Done. Container will auto-remove.");
@@ -128,7 +156,7 @@ async function joinMeeting(page: Page, meetingUrl: string): Promise<void> {
   await page.waitForSelector(SELECTORS.leaveCall, { timeout: 60000 });
   console.log("[VozNota Bot] ✅ Successfully joined meeting");
 
-  await storage.updateBotSession(MEETING_ID, { status: "in_meeting", joinedAt: new Date() });
+  await reportStatus("in_meeting");
 }
 
 async function turnOffMicAndCamera(page: Page): Promise<void> {
@@ -199,7 +227,8 @@ async function tryJoinButtons(page: Page): Promise<boolean> {
 async function captureAudio(
   page: Page,
   meetingId: string,
-  wsUrl: string
+  wsUrl: string,
+  token: string
 ): Promise<void> {
   console.log("[VozNota Bot] Injecting audio capture...");
 
@@ -209,7 +238,7 @@ async function captureAudio(
   // Inject audio capture code into the page context
   // This runs in the browser, not Node.js — has access to Web Audio API
   await page.evaluate(
-    ({ wsUrl, meetingId }) => {
+    ({ wsUrl, meetingId, token }) => {
       const audioCtx = new AudioContext();
       const dest = audioCtx.createMediaStreamDestination();
 
@@ -250,7 +279,7 @@ async function captureAudio(
       observer.observe(document.body, { childList: true, subtree: true });
 
       // Connect to VozNota backend via WebSocket
-      const ws = new WebSocket(`${wsUrl}?meetingId=${meetingId}`);
+      const ws = new WebSocket(`${wsUrl}?meetingId=${encodeURIComponent(meetingId)}&token=${encodeURIComponent(token)}`);
 
       ws.onopen = () => {
         console.log("[VozNota] WebSocket connected, starting MediaRecorder");
@@ -280,51 +309,62 @@ async function captureAudio(
         (window as any).__voznota_recorder?.stop();
       };
     },
-    { wsUrl, meetingId }
+    { wsUrl, meetingId, token }
   );
 
   console.log("[VozNota Bot] ✅ Audio capture injected");
 }
 
 /**
- * Wait for the meeting to end.
- * Detects: Leave banner, meeting ended notice, or timeout (100 min).
+ * Wait for the meeting to end. Detects: end/removed banners (PT/EN), the in-call controls
+ * disappearing for 30 s straight (page navigated away after hang-up/kick), a closed page,
+ * or the max duration.
  */
+const END_SIGNALS = [
+  'text="The call has ended"',
+  'text="A chamada foi encerrada"',
+  'text="You\'ve been removed from the meeting"',
+  'text="Você foi removido da reunião"',
+  'text="Your request to join was denied"',
+  'text="Você saiu da reunião"',
+  'text="You left the meeting"',
+];
+const POLL_MS = 5_000;
+const MISSING_CONTROLS_LIMIT = 6; // 6 × 5 s
+
 async function waitForMeetingEnd(page: Page): Promise<void> {
   console.log("[VozNota Bot] Waiting for meeting to end...");
+  const deadline = Date.now() + MAX_MEETING_DURATION_MS;
+  let missing = 0;
 
-  const endSignals = [
-    'text="The call has ended"',
-    'text="A chamada foi encerrada"',
-    'text="You\'ve been removed from the meeting"',
-    'text="Você foi removido da reunião"',
-    'text="Your request to join was denied"',
-  ];
+  while (Date.now() < deadline && !page.isClosed()) {
+    let ended = false;
+    for (const sel of END_SIGNALS) {
+      if (await page.locator(sel).first().isVisible().catch(() => false)) {
+        ended = true;
+        break;
+      }
+    }
+    if (ended) break;
 
-  try {
-    await Promise.race([
-      // Wait for any end signal
-      Promise.any(
-        endSignals.map((selector) =>
-          page.waitForSelector(selector, { timeout: MAX_MEETING_DURATION_MS })
-        )
-      ),
-      // Timeout after 100 minutes
-      new Promise<void>((resolve) =>
-        setTimeout(resolve, MAX_MEETING_DURATION_MS)
-      ),
-    ]);
-  } catch {}
+    // count() (no DOM) em vez de isVisible(): a barra do Meet pode se esconder sem a chamada ter acabado.
+    const inCall = (await page.locator(SELECTORS.leaveCall).count().catch(() => 1)) > 0;
+    missing = inCall ? 0 : missing + 1;
+    if (missing >= MISSING_CONTROLS_LIMIT) break;
+
+    await page.waitForTimeout(POLL_MS).catch(() => {});
+  }
 
   // Cleanup audio capture
-  await page.evaluate(() => {
-    (window as any).__voznota_recorder?.stop();
-    (window as any).__voznota_ws?.close();
-    (window as any).__voznota_observer?.disconnect();
-  }).catch(() => {});
+  await page
+    .evaluate(() => {
+      (window as any).__voznota_recorder?.stop();
+      (window as any).__voznota_ws?.close();
+      (window as any).__voznota_observer?.disconnect();
+    })
+    .catch(() => {});
 
   console.log("[VozNota Bot] Meeting ended");
-  await storage.updateBotSession(MEETING_ID, { status: "ended", endedAt: new Date() });
 }
 
 // Entry point

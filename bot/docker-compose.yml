@@ -1,36 +1,77 @@
-version: "3.9"
+﻿# Backend + lançador de bots + PostgreSQL.
+# Uso (a partir de bot/):  docker compose --env-file ../.env up -d --build
+# Primeira vez: aplicar o schema ->  docker compose run --rm backend npx prisma db push   (requer a CLI do prisma;
+# alternativa: rodar `npx prisma db push` em backend/ apontando DATABASE_URL para localhost:5432).
 
 services:
-  # Bot launcher API
+  postgres:
+    image: postgres:15
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: voznota
+      POSTGRES_USER: voznota
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "127.0.0.1:5432:5432" # só o próprio host; nunca publique o banco na internet
+    networks: [voznota]
+
+  # API principal (única porta exposta ao mundo, atrás de um proxy TLS)
+  backend:
+    build:
+      context: ../backend
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: postgresql://voznota:${POSTGRES_PASSWORD}@postgres:5432/voznota
+      JWT_SECRET: ${JWT_SECRET:?defina JWT_SECRET}
+      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:?defina TOKEN_ENCRYPTION_KEY}
+      BOT_LAUNCHER_URL: http://launcher:3002
+      BOT_LAUNCHER_API_KEY: ${BOT_LAUNCHER_API_KEY:?defina BOT_LAUNCHER_API_KEY}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_PLAY_PACKAGE_NAME: ${GOOGLE_PLAY_PACKAGE_NAME:-}
+      GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON:-}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
+      PORT: "3000"
+    volumes:
+      - uploads:/data/uploads
+    depends_on: [postgres, launcher]
+    networks: [voznota]
+
+  # Lançador de bots: NÃO publica porta; só o backend e os containers dos bots o alcançam.
   launcher:
     build:
       context: .
       dockerfile: Dockerfile.launcher
-    ports:
-      - "3002:3002"
+    restart: unless-stopped
+    expose:
+      - "3002"
     environment:
-      - DATABASE_URL=${DATABASE_URL}
-      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
-      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
-      - AWS_REGION=us-east-1
-      - BOT_IMAGE=voznota-bot
-      - BOT_AUDIO_WS_URL=${BOT_AUDIO_WS_URL}
+      DATABASE_URL: postgresql://voznota:${POSTGRES_PASSWORD}@postgres:5432/voznota
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      BOT_LAUNCHER_API_KEY: ${BOT_LAUNCHER_API_KEY:?defina BOT_LAUNCHER_API_KEY}
+      BOT_IMAGE: ${BOT_IMAGE:-voznota-bot}
+      # Endereços como vistos de DENTRO dos containers dos bots (mesma rede "voznota").
+      BOT_AUDIO_WS_URL: ${BOT_AUDIO_WS_URL:-ws://launcher:3002/bot-audio}
+      BOT_CONTROL_URL: ${BOT_CONTROL_URL:-http://launcher:3002}
+      BOT_DOCKER_NETWORK: voznota
+      BOT_AUTH_FILE_HOST: ${BOT_AUTH_FILE_HOST:?caminho absoluto do auth.json no host}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock  # spawn bot containers
-    depends_on:
-      - postgres
+      - /var/run/docker.sock:/var/run/docker.sock # sobe os containers dos bots (equivale a root no host)
+    depends_on: [postgres]
+    networks: [voznota]
 
-  # PostgreSQL
-  postgres:
-    image: postgres:15
-    environment:
-      POSTGRES_DB: voznota
-      POSTGRES_USER: voznota
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
-    volumes:
-      - pgdata:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
+networks:
+  voznota:
+    name: voznota
 
 volumes:
   pgdata:
+  uploads:

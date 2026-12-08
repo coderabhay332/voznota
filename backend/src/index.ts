@@ -11,13 +11,23 @@ import path from "node:path";
 import bcrypt from "bcryptjs";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { expressjwt, type Request as JWTRequest } from "express-jwt";
-import jwt from "jsonwebtoken";
+import helmet from "helmet";
 import multer from "multer";
 import type { Prisma } from "@prisma/client";
 import { google } from "googleapis";
 import { PLAN_MINUTES, prisma, type Plan } from "./db.js";
 import { decrypt, encrypt } from "./crypto.js";
 import { launcher, LauncherError } from "./launcher.js";
+import { allowUnverified, isConfigured as playConfigured, PlayVerificationError, verifyPlayPurchase } from "./playBilling.js";
+import {
+  JWT_AUDIENCE,
+  JWT_ISSUER,
+  SHORT_TTL_SECONDS,
+  isRevoked,
+  limits,
+  revokeToken as persistRevocation,
+  signToken as signJwt,
+} from "./security.js";
 import { attachWebSocket } from "./websocket.js";
 
 const JWT_SECRET = process.env.JWT_SECRET;
@@ -40,6 +50,14 @@ class HttpError extends Error {
 }
 
 const app = express();
+// Atrás de proxy/ALB, defina TRUST_PROXY (nº de proxies confiáveis). Sem isso req.ip é o do proxy
+// e o limite de taxa por IP passa a valer para todos os clientes juntos.
+if (process.env.TRUST_PROXY) {
+  const n = Number(process.env.TRUST_PROXY);
+  app.set("trust proxy", Number.isInteger(n) && n >= 0 ? n : process.env.TRUST_PROXY);
+}
+app.use(helmet());
+app.use(limits.global);
 app.use(express.json({ limit: "100kb" }));
 
 const asyncRoute =
@@ -47,12 +65,17 @@ const asyncRoute =
   (req: Request, res: Response, next: NextFunction) =>
     fn(req as JWTRequest, res).catch(next);
 
-const requireAuth = expressjwt({ secret: JWT_SECRET, algorithms: ["HS256"] });
+const requireAuth = expressjwt({
+  secret: JWT_SECRET,
+  algorithms: ["HS256"],
+  issuer: JWT_ISSUER,
+  audience: JWT_AUDIENCE,
+});
 const userId = (req: JWTRequest) => String(req.auth?.sub);
 
-function signToken(id: string): string {
-  return jwt.sign({}, JWT_SECRET!, { subject: id, expiresIn: "7d", algorithm: "HS256" });
-}
+const signToken = (id: string) => signJwt(JWT_SECRET!, id);
+// bcrypt ignora tudo após 72 bytes; limita em bytes (não em caracteres) para não truncar em silêncio.
+const MAX_PASSWORD_BYTES = 72;
 
 const publicUser = (u: { id: string; email: string; name: string; plan: string; minutesUsed: number; createdAt: Date }) => ({
   id: u.id,
@@ -74,13 +97,17 @@ app.get("/health", (_req, res) => {
 
 app.post(
   "/api/v1/auth/register",
+  limits.register,
   asyncRoute(async (req, res) => {
     const { email, password, name } = req.body ?? {};
     if (typeof email !== "string" || !EMAIL_RE.test(email) || email.length > 254) {
       throw new HttpError(400, "E-mail inválido");
     }
-    if (typeof password !== "string" || password.length < 8 || password.length > 72) {
-      throw new HttpError(400, "A senha deve ter entre 8 e 72 caracteres");
+    if (typeof password !== "string" || password.length < 8 || Buffer.byteLength(password) > MAX_PASSWORD_BYTES) {
+      throw new HttpError(400, "A senha deve ter pelo menos 8 caracteres e no máximo 72 bytes");
+    }
+    if (password.toLowerCase() === email.trim().toLowerCase()) {
+      throw new HttpError(400, "A senha não pode ser igual ao e-mail");
     }
     if (typeof name !== "string" || !name.trim() || name.length > 100) {
       throw new HttpError(400, "Nome é obrigatório");
@@ -98,9 +125,11 @@ app.post(
 
 app.post(
   "/api/v1/auth/login",
+  limits.loginIp,
+  limits.loginAccount,
   asyncRoute(async (req, res) => {
     const { email, password } = req.body ?? {};
-    if (typeof email !== "string" || typeof password !== "string") {
+    if (typeof email !== "string" || typeof password !== "string" || password.length > 1024) {
       throw new HttpError(400, "E-mail e senha são obrigatórios");
     }
     const user = await prisma.user.findUnique({ where: { email: email.trim().toLowerCase() } });
@@ -114,7 +143,7 @@ app.post(
 // API estendida: helpers
 // ---------------------------------------------------------------------------
 
-const UPLOAD_DIR = "/tmp/voznota_uploads";
+const UPLOAD_DIR = process.env.UPLOAD_DIR || "/tmp/voznota_uploads";
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 const IMAGE_EXT: Record<string, string> = { "image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp" };
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -310,20 +339,15 @@ const imageUpload: express.RequestHandler = (req, res, next) => {
   });
 };
 
-// Tokens invalidados por /logout (em memória: some ao reiniciar; JWT expira em até 7 dias).
-const revokedTokens = new Map<string, number>();
+// Logout revoga o jti no banco (persistente); o middleware de /api/v1 consulta a tabela.
 function bearer(req: Request): string | null {
   const m = /^Bearer (.+)$/.exec(req.headers.authorization ?? "");
   return m ? m[1] : null;
 }
-function revokeToken(token: string): void {
-  const now = Date.now();
-  for (const [k, exp] of revokedTokens) if (exp < now) revokedTokens.delete(k);
-  const decoded = jwt.decode(token) as { exp?: number } | null;
-  revokedTokens.set(sha256(token), (decoded?.exp ?? Math.floor(now / 1000) + 7 * 86400) * 1000);
-}
+const revokeToken = (token: string) => persistRevocation(JWT_SECRET!, token);
 
-app.use("/uploads", express.static(UPLOAD_DIR, { index: false, dotfiles: "deny", setHeaders: (r) => r.setHeader("X-Content-Type-Options", "nosniff") }));
+const UPLOAD_PUBLIC_OPTS = { index: false, dotfiles: "deny", setHeaders: (r: Response) => r.setHeader("X-Content-Type-Options", "nosniff") } as const;
+app.use("/uploads", express.static(UPLOAD_DIR, UPLOAD_PUBLIC_OPTS));
 
 // ---------------------------------------------------------------------------
 // API estendida: rotas públicas (sem JWT)
@@ -334,6 +358,7 @@ app.use("/api/v1", publicApi);
 
 publicApi.post(
   "/check_email",
+  limits.authIp,
   asyncRoute(async (req, res) => {
     const email = reqString(req.body?.email, "E-mail", 254).toLowerCase();
     if (!EMAIL_RE.test(email)) throw new HttpError(400, "E-mail inválido");
@@ -344,6 +369,7 @@ publicApi.post(
 
 publicApi.post(
   "/reset_password",
+  limits.authIp,
   asyncRoute(async (req, res) => {
     const email = reqString(req.body?.email, "E-mail", 254).toLowerCase();
     if (!EMAIL_RE.test(email)) throw new HttpError(400, "E-mail inválido");
@@ -357,6 +383,7 @@ publicApi.post(
 // GET /api/v1/shared_speech?token=X — acesso público via token de compartilhamento
 publicApi.get(
   "/shared_speech",
+  limits.publicShare,
   asyncRoute(async (req, res) => {
     const token = param(req, "token");
     if (typeof token !== "string" || !SHARE_TOKEN_RE.test(token)) throw new HttpError(404, "Link de compartilhamento inválido");
@@ -390,24 +417,33 @@ publicApi.get(
 
 const api = express.Router();
 api.use(requireAuth);
-// Rejeita tokens invalidados por /logout.
+// Estrito: o token precisa ter jti, não estar revogado e pertencer a um usuário que ainda existe.
 api.use((req, _res, next) => {
-  const token = bearer(req);
-  if (token && (revokedTokens.get(sha256(token)) ?? 0) > Date.now()) {
-    return next(new HttpError(401, "Token ausente ou inválido"));
-  }
-  next();
+  const auth = (req as JWTRequest).auth;
+  const unauthorized = () => new HttpError(401, "Token ausente ou inválido");
+  if (!auth?.sub || !auth.jti) return next(unauthorized());
+  Promise.all([isRevoked(auth.jti), prisma.user.findUnique({ where: { id: auth.sub }, select: { id: true } })])
+    .then(([revoked, user]) => next(revoked || !user ? unauthorized() : undefined))
+    .catch(next);
 });
+api.use(limits.user);
 app.use("/api/v1", api);
 
-/** Usuário atual ou 401 (token válido de usuário removido). */
+/** Usuário atual, lido do banco (precisa refletir minutesUsed/plan após reconcile). */
 async function currentUser(req: JWTRequest) {
   const user = await prisma.user.findUnique({ where: { id: userId(req) } });
   if (!user) throw new HttpError(401, "Usuário não encontrado");
   return user;
 }
 
-/** Converte sessões de bot finalizadas em gravações concluídas e contabiliza os minutos. */
+/** Tempo máximo esperando o resumo após o fim da reunião antes de dar a gravação por concluída. */
+const PROCESSING_GRACE_MS = 10 * 60_000;
+
+/**
+ * Converte sessões de bot finalizadas em gravações e contabiliza os minutos (uma única vez).
+ * recording -> processing (sessão encerrada) -> ended (resumo pronto, ou prazo esgotado).
+ * Gravações por upload não têm pipeline posterior e vão direto a "ended".
+ */
 async function reconcileSpeeches(uid: string): Promise<void> {
   const open = await prisma.speech.findMany({
     where: { userId: uid, status: { in: ["recording", "processing"] } },
@@ -416,25 +452,33 @@ async function reconcileSpeeches(uid: string): Promise<void> {
     const session = await prisma.botSession.findUnique({ where: { meetingId: speech.otid } });
     if (!session) continue;
     if (session.status === "error") {
-      await prisma.speech.update({ where: { id: speech.id }, data: { status: "error" } });
-    } else if (session.status === "ended") {
+      await prisma.speech.updateMany({ where: { id: speech.id, status: { in: ["recording", "processing"] } }, data: { status: "error" } });
+      continue;
+    }
+    if (session.status !== "ended") continue;
+
+    if (speech.status === "recording") {
       const seconds =
         session.joinedAt && session.endedAt
           ? Math.max(Math.round((session.endedAt.getTime() - session.joinedAt.getTime()) / 1000), 0)
           : 0;
-      // updateMany com filtro de status garante que os minutos sejam somados uma única vez.
+      // O filtro por status garante que os minutos sejam somados uma única vez.
       await prisma.$transaction(async (tx) => {
         const changed = await tx.speech.updateMany({
-          where: { id: speech.id, status: { not: "ended" } },
-          data: { status: "ended", duration: seconds },
+          where: { id: speech.id, status: "recording" },
+          data: { status: "processing", duration: seconds },
         });
         if (changed.count === 1 && seconds > 0) {
-          await tx.user.update({
-            where: { id: uid },
-            data: { minutesUsed: { increment: Math.ceil(seconds / 60) } },
-          });
+          await tx.user.update({ where: { id: uid }, data: { minutesUsed: { increment: Math.ceil(seconds / 60) } } });
         }
       });
+    }
+
+    const isUpload = session.confUrl.startsWith("upload://");
+    const stale = !!session.endedAt && Date.now() - session.endedAt.getTime() > PROCESSING_GRACE_MS;
+    const hasSummary = isUpload || stale ? true : !!(await prisma.meetingSummary.findUnique({ where: { meetingId: speech.otid }, select: { id: true } }));
+    if (hasSummary) {
+      await prisma.speech.updateMany({ where: { id: speech.id, status: "processing" }, data: { status: "ended" } });
     }
   }
 }
@@ -442,6 +486,7 @@ async function reconcileSpeeches(uid: string): Promise<void> {
 // POST /api/v1/manage_virtual_assistant { conf_url, action, meeting_len, calendar_meeting_id }
 api.post(
   "/manage_virtual_assistant",
+  limits.botStart,
   asyncRoute(async (req, res) => {
     const { conf_url, action, meeting_len, calendar_meeting_id, otid } = req.body ?? {};
     const uid = userId(req);
@@ -534,17 +579,12 @@ api.get(
   "/speeches",
   asyncRoute(async (req, res) => {
     const uid = userId(req);
-    const page = Math.max(parseInt(String(req.query.page ?? "1"), 10) || 1, 1);
-    const pageSize = Math.min(Math.max(parseInt(String(req.query.page_size ?? "20"), 10) || 20, 1), 100);
+    const { page, pageSize, skip } = pagination(req);
     await reconcileSpeeches(uid);
+    const where = { userId: uid, status: { not: "trashed" } };
     const [total, rows] = await Promise.all([
-      prisma.speech.count({ where: { userId: uid } }),
-      prisma.speech.findMany({
-        where: { userId: uid },
-        orderBy: { createdAt: "desc" },
-        skip: (page - 1) * pageSize,
-        take: pageSize,
-      }),
+      prisma.speech.count({ where }),
+      prisma.speech.findMany({ where, orderBy: { createdAt: "desc" }, skip, take: pageSize }),
     ]);
     res.json({
       speeches: rows.map((s) => ({
@@ -741,13 +781,13 @@ api.get(
   "/get_jwt_token",
   asyncRoute(async (req, res) => {
     const user = await currentUser(req);
-    const token = jwt.sign({}, JWT_SECRET!, { subject: user.id, expiresIn: "15m", algorithm: "HS256" });
-    res.json({ token, expires_in: 900 });
+    res.json({ token: signJwt(JWT_SECRET!, user.id, SHORT_TTL_SECONDS), expires_in: SHORT_TTL_SECONDS });
   })
 );
 
 api.post(
   "/request_confirmation_email",
+  limits.email,
   asyncRoute(async (req, res) => {
     const user = await currentUser(req);
     if (user.emailVerifiedAt) {
@@ -764,6 +804,7 @@ api.post(
 
 api.post(
   "/email_confirm",
+  limits.sensitive,
   asyncRoute(async (req, res) => {
     const token = reqString(req.body?.token, "token", 200);
     const user = await currentUser(req);
@@ -786,6 +827,7 @@ api.put(
 
 api.post(
   "/upload_profile_image",
+  limits.upload,
   imageUpload,
   asyncRoute(async (req, res) => {
     const file = (req as unknown as Request).file!;
@@ -804,8 +846,15 @@ api.post(
 
 api.post(
   "/delete_user_account",
+  limits.sensitive,
   asyncRoute(async (req, res) => {
     const user = await currentUser(req);
+    // Reautenticação: ação irreversível exige a senha atual, não só um token válido.
+    const password = req.body?.password;
+    if (typeof password !== "string" || !password || password.length > 1024) {
+      throw new HttpError(400, "Informe sua senha para excluir a conta");
+    }
+    if (!(await bcrypt.compare(password, user.password))) throw new HttpError(403, "Senha incorreta");
     const uid = user.id;
     const speeches = await prisma.speech.findMany({ where: { userId: uid }, select: { otid: true, imageUrl: true } });
     const otids = speeches.map((s) => s.otid);
@@ -841,22 +890,35 @@ api.get(
   })
 );
 
-// Atenção: sem verificação junto ao Google Play, qualquer token enviado concede o plano.
+// A compra é verificada no Google Play antes de conceder o plano (ver playBilling.ts).
 api.post(
   "/plan_subscribe_android",
+  limits.sensitive,
   asyncRoute(async (req, res) => {
-    const orderId = reqString(req.body?.order_id, "order_id", 200);
     const packageName = reqString(req.body?.package_name, "package_name", 200);
     const productId = reqString(req.body?.product_id, "product_id", 200);
     const purchaseToken = reqString(req.body?.token, "token", 2000);
     const uid = userId(req);
     const plan: Plan = /team/i.test(productId) ? "team" : "pro";
 
-    const existing = await prisma.subscription.findUnique({ where: { orderId } });
-    if (existing && existing.userId !== uid) throw new HttpError(409, "Este pedido já está associado a outra conta");
-    console.warn(`[BILLING] Compra Android ${orderId} aceita sem verificação no Google Play`);
+    let orderId: string;
+    let endDate: Date | null = null;
+    if (allowUnverified() && !playConfigured()) {
+      orderId = reqString(req.body?.order_id, "order_id", 200);
+      console.warn(`[BILLING] DEV: compra ${orderId} aceita sem verificação (ALLOW_UNVERIFIED_PURCHASES)`);
+    } else {
+      const v = await verifyPlayPurchase({ packageName, productId, purchaseToken });
+      orderId = v.orderId ?? reqString(req.body?.order_id, "order_id", 200);
+      endDate = v.expiresAt;
+    }
 
-    const data = { plan, status: "active", packageName, productId, purchaseToken };
+    const used = await prisma.subscription.findFirst({
+      where: { userId: { not: uid }, OR: [{ orderId }, { purchaseToken }] },
+      select: { id: true },
+    });
+    if (used) throw new HttpError(409, "Esta compra já está associada a outra conta");
+
+    const data = { plan, status: "active", packageName, productId, purchaseToken, endDate };
     await prisma.$transaction([
       prisma.subscription.upsert({
         where: { orderId },
@@ -892,6 +954,7 @@ api.post(
 
 api.post(
   "/share_speech",
+  limits.share,
   asyncRoute(async (req, res) => {
     const shareType = req.body?.share_type;
     if (shareType !== "view" && shareType !== "edit") throw new HttpError(400, "share_type deve ser 'view' ou 'edit'");
@@ -912,6 +975,9 @@ api.post(
   "/move_to_trash_bin",
   asyncRoute(async (req, res) => {
     const speech = await ownedSpeech(userId(req), req.body?.otid);
+    if (speech.status === "recording" || speech.status === "processing") {
+      throw new HttpError(409, "Aguarde a gravação terminar antes de enviá-la para a lixeira");
+    }
     await prisma.speech.update({ where: { id: speech.id }, data: { status: "trashed" } });
     res.json({ otid: speech.otid, status: "trashed" });
   })
@@ -920,7 +986,7 @@ api.post(
 api.post(
   "/bulk_to_trash_bin",
   asyncRoute(async (req, res) => {
-    const count = await setStatus(userId(req), strList(req.body?.otids, "otids"), { not: "trashed" }, "trashed");
+    const count = await setStatus(userId(req), strList(req.body?.otids, "otids"), { in: ["ended", "error"] }, "trashed");
     res.json({ updated: count });
   })
 );
@@ -966,6 +1032,7 @@ api.post(
 
 api.post(
   "/upload_speech_image",
+  limits.upload,
   imageUpload,
   asyncRoute(async (req, res) => {
     const file = (req as unknown as Request).file!;
@@ -1346,6 +1413,7 @@ api.get(
 
 api.post(
   "/add_group_members",
+  limits.share,
   asyncRoute(async (req, res) => {
     const emails = emailList(req.body?.emails);
     const m = await groupOwnership(userId(req), req.body?.group_id);
@@ -1385,6 +1453,7 @@ api.get(
 
 api.post(
   "/send_referral_email",
+  limits.email,
   asyncRoute(async (req, res) => {
     const email = reqString(req.body?.email, "E-mail", 254).toLowerCase();
     if (!EMAIL_RE.test(email)) throw new HttpError(400, "E-mail inválido");
@@ -1479,6 +1548,7 @@ async function exportData(req: JWTRequest) {
 
 api.get(
   "/dropbox_speech_txt",
+  limits.export,
   asyncRoute(async (req, res) => {
     const { speech, segments } = await exportData(req);
     sendDownload(res, speech.title, "txt", "text/plain; charset=utf-8", toTxt(segments));
@@ -1487,6 +1557,7 @@ api.get(
 
 api.get(
   "/dropbox_speech_srt",
+  limits.export,
   asyncRoute(async (req, res) => {
     const { speech, segments } = await exportData(req);
     sendDownload(res, speech.title, "srt", "application/x-subrip; charset=utf-8", toSrt(segments));
@@ -1496,6 +1567,7 @@ api.get(
 // Conteúdo em texto simples com MIME de .docx (conforme especificado; não é um DOCX real).
 api.get(
   "/dropbox_speech_word",
+  limits.export,
   asyncRoute(async (req, res) => {
     const { speech, segments } = await exportData(req);
     sendDownload(res, speech.title, "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", toTxt(segments));
@@ -1573,7 +1645,6 @@ async function endUploadSession(uid: string, otid: string, endedAt: Date) {
   if (session.status !== "ended") {
     const end = new Date(Math.min(Math.max(endedAt.getTime(), session.joinedAt?.getTime() ?? 0), Date.now()));
     await prisma.botSession.updateMany({ where: { id: session.id, status: { not: "ended" } }, data: { status: "ended", endedAt: end } });
-    await prisma.speech.updateMany({ where: { otid, userId: uid, status: "recording" }, data: { status: "processing" } });
   }
   await reconcileSpeeches(uid);
   return ownedSpeech(uid, otid);
@@ -1646,10 +1717,16 @@ api.post(
 // Erros
 // ---------------------------------------------------------------------------
 
+app.use((_req: Request, res: Response) => {
+  res.status(404).json({ error: "Rota não encontrada" });
+});
+
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   if (err?.name === "UnauthorizedError") {
     res.status(401).json({ error: "Token ausente ou inválido" });
   } else if (err instanceof HttpError) {
+    res.status(err.status).json({ error: err.message });
+  } else if (err instanceof PlayVerificationError) {
     res.status(err.status).json({ error: err.message });
   } else if (err instanceof LauncherError) {
     res.status(err.status >= 400 && err.status < 500 ? err.status : 502).json({ error: err.message });

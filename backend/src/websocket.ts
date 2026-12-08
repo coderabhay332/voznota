@@ -13,14 +13,18 @@
  */
 
 import type http from "node:http";
-import jwt from "jsonwebtoken";
 import { WebSocketServer, type WebSocket } from "ws";
 import { prisma } from "./db.js";
+import { authenticate } from "./security.js";
 
 const WS_PATH = "/api/v2/client";
 const POLL_MS = 1000;
 const PING_MS = 30_000;
 const MAX_SUBSCRIPTIONS = 20;
+const MAX_CONNECTIONS_PER_USER = 5;
+const MAX_MESSAGES = 30; // por janela de MESSAGE_WINDOW_MS
+const MESSAGE_WINDOW_MS = 10_000;
+const MAX_MEETING_ID = 64;
 
 interface Subscription {
   lastSegmentId: number;
@@ -33,13 +37,15 @@ interface Client {
   userId: string;
   subs: Map<string, Subscription>;
   alive: boolean;
+  msgWindowStart: number;
+  msgCount: number;
 }
 
 export function attachWebSocket(server: http.Server, jwtSecret: string): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   const clients = new Set<Client>();
 
-  server.on("upgrade", (req, socket, head) => {
+  server.on("upgrade", async (req, socket, head) => {
     const url = new URL(req.url ?? "", "http://localhost");
     if (url.pathname !== WS_PATH) return; // outros handlers de upgrade (se houver) cuidam do resto
 
@@ -49,25 +55,37 @@ export function attachWebSocket(server: http.Server, jwtSecret: string): WebSock
     };
     const token = url.searchParams.get("token");
     if (!token) return deny(401, "Unauthorized");
-    let uid: string;
+    // Mesma regra da API REST: assinatura/iss/aud/exp, jti não revogado e usuário existente.
+    let uid: string | null;
     try {
-      const payload = jwt.verify(token, jwtSecret, { algorithms: ["HS256"] });
-      if (typeof payload === "string" || !payload.sub) return deny(401, "Unauthorized");
-      uid = payload.sub;
+      uid = await authenticate(jwtSecret, token);
     } catch {
-      return deny(401, "Unauthorized");
+      return deny(503, "Service Unavailable");
     }
+    if (!uid) return deny(401, "Unauthorized");
+    let open = 0;
+    for (const c of clients) if (c.userId === uid) open++;
+    if (open >= MAX_CONNECTIONS_PER_USER) return deny(429, "Too Many Requests");
     wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, uid));
   });
 
   wss.on("connection", (ws: WebSocket, uid: string) => {
-    const client: Client = { ws, userId: uid, subs: new Map(), alive: true };
+    const client: Client = { ws, userId: uid, subs: new Map(), alive: true, msgWindowStart: Date.now(), msgCount: 0 };
     clients.add(client);
 
     ws.on("pong", () => (client.alive = true));
     ws.on("close", () => clients.delete(client));
     ws.on("error", () => clients.delete(client));
     ws.on("message", (raw) => {
+      const now = Date.now();
+      if (now - client.msgWindowStart > MESSAGE_WINDOW_MS) {
+        client.msgWindowStart = now;
+        client.msgCount = 0;
+      }
+      if (++client.msgCount > MAX_MESSAGES) {
+        ws.close(1008, "Rate limit");
+        return;
+      }
       handleMessage(client, raw.toString()).catch((err) =>
         console.error("[WS] Erro ao tratar mensagem:", err)
       );
@@ -86,7 +104,7 @@ export function attachWebSocket(server: http.Server, jwtSecret: string): WebSock
       return send(client, { type: "error", message: "Mensagem inválida" });
     }
     const meetingId = msg?.meetingId;
-    if (typeof meetingId !== "string" || !meetingId) {
+    if (typeof meetingId !== "string" || !meetingId || meetingId.length > MAX_MEETING_ID) {
       return send(client, { type: "error", message: "meetingId é obrigatório" });
     }
 
