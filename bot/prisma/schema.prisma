@@ -1,0 +1,87 @@
+// Schema do bot (PostgreSQL). O bot só usa `prisma generate`.
+// As migrations são de responsabilidade de backend/prisma/schema.prisma,
+// que é um superconjunto deste schema e usa o mesmo banco de dados.
+// Mantenha os modelos abaixo idênticos nos dois arquivos.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// status: pending | joining | in_meeting | ended | error
+model BotSession {
+  id                String    @id @default(uuid())
+  meetingId         String    @unique
+  userId            String?
+  confUrl           String
+  calendarMeetingId String?
+  status            String    @default("pending")
+  joinedAt          DateTime?
+  endedAt           DateTime?
+  error             String?
+  createdAt         DateTime  @default(now())
+
+  @@index([userId])
+  @@map("bot_sessions")
+}
+
+model TranscriptSegment {
+  id           Int      @id @default(autoincrement())
+  meetingId    String
+  speakerLabel String
+  text         String
+  startTime    Float
+  endTime      Float
+  isPartial    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([meetingId, id])
+  @@map("transcript_segments")
+}
+
+model MeetingSummary {
+  id          String   @id @default(uuid())
+  meetingId   String   @unique
+  summary     String
+  keyPoints   Json
+  actionItems Json
+  decisions   Json
+  language    String   @default("pt-BR")
+  createdAt   DateTime @default(now())
+
+  @@map("meeting_summaries")
+}
+
+model CalendarEvent {
+  id                String   @id @default(uuid())
+  userId            String
+  calendarMeetingId String
+  title             String
+  confUrl           String
+  startTime         DateTime
+  endTime           DateTime
+  autoJoin          Boolean  @default(false)
+  attendeeEmails    String[]
+  createdAt         DateTime @default(now())
+
+  @@unique([userId, calendarMeetingId])
+  @@index([userId, startTime])
+  @@map("calendar_events")
+}
+
+// autoStartType: always | off | scheduled
+model UserSettings {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  autoStartType     String   @default("off")
+  autoShare         Boolean  @default(false)
+  lgpdConsentEmails Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("user_settings")
+}

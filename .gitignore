@@ -35,3 +35,6 @@ npm-debug.log*
 # Room DB (local dev)
 *.db
 *.sqlite
+
+# VozNota: sessão do Google do bot (segredo!)
+auth.json

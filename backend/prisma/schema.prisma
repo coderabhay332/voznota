@@ -1,0 +1,154 @@
+// Schema do backend (PostgreSQL). Dono das migrations do banco compartilhado.
+// Os modelos do bot (BotSession ... UserSettings) são cópias idênticas de
+// bot/prisma/schema.prisma: o backend lê o mesmo banco que o bot grava.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// plan: free | pro | team
+model User {
+  id          String   @id @default(uuid())
+  email       String   @unique
+  password    String // hash bcrypt
+  name        String
+  plan        String   @default("free")
+  minutesUsed Int      @default(0)
+  createdAt   DateTime @default(now())
+
+  speeches      Speech[]
+  integrations  Integration[]
+  subscriptions Subscription[]
+
+  @@map("users")
+}
+
+// otid == BotSession.meetingId == TranscriptSegment.meetingId
+// status: recording | processing | ended | error
+model Speech {
+  id                String   @id @default(uuid())
+  otid              String   @unique
+  userId            String
+  title             String
+  language          String   @default("pt-BR")
+  duration          Int      @default(0) // segundos
+  status            String   @default("recording")
+  calendarMeetingId String?
+  createdAt         DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@map("speeches")
+}
+
+// provider: google | microsoft | zoom. Tokens criptografados (AES-256-GCM).
+model Integration {
+  id           String    @id @default(uuid())
+  userId       String
+  provider     String
+  accessToken  String
+  refreshToken String?
+  expiresAt    DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, provider])
+  @@map("integrations")
+}
+
+// status: pending | active | canceled | expired
+model Subscription {
+  id               String    @id @default(uuid())
+  userId           String
+  plan             String
+  pixTransactionId String?   @unique
+  status           String    @default("pending")
+  startDate        DateTime  @default(now())
+  endDate          DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("subscriptions")
+}
+
+// ---- Modelos compartilhados com o bot (manter idênticos) ----
+// status: pending | joining | in_meeting | ended | error
+model BotSession {
+  id                String    @id @default(uuid())
+  meetingId         String    @unique
+  userId            String?
+  confUrl           String
+  calendarMeetingId String?
+  status            String    @default("pending")
+  joinedAt          DateTime?
+  endedAt           DateTime?
+  error             String?
+  createdAt         DateTime  @default(now())
+
+  @@index([userId])
+  @@map("bot_sessions")
+}
+
+model TranscriptSegment {
+  id           Int      @id @default(autoincrement())
+  meetingId    String
+  speakerLabel String
+  text         String
+  startTime    Float
+  endTime      Float
+  isPartial    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([meetingId, id])
+  @@map("transcript_segments")
+}
+
+model MeetingSummary {
+  id          String   @id @default(uuid())
+  meetingId   String   @unique
+  summary     String
+  keyPoints   Json
+  actionItems Json
+  decisions   Json
+  language    String   @default("pt-BR")
+  createdAt   DateTime @default(now())
+
+  @@map("meeting_summaries")
+}
+
+model CalendarEvent {
+  id                String   @id @default(uuid())
+  userId            String
+  calendarMeetingId String
+  title             String
+  confUrl           String
+  startTime         DateTime
+  endTime           DateTime
+  autoJoin          Boolean  @default(false)
+  attendeeEmails    String[]
+  createdAt         DateTime @default(now())
+
+  @@unique([userId, calendarMeetingId])
+  @@index([userId, startTime])
+  @@map("calendar_events")
+}
+
+// autoStartType: always | off | scheduled
+model UserSettings {
+  id                String   @id @default(uuid())
+  userId            String   @unique
+  autoStartType     String   @default("off")
+  autoShare         Boolean  @default(false)
+  lgpdConsentEmails Boolean  @default(true)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@map("user_settings")
+}

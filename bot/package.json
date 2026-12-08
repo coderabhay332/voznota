@@ -1,0 +1,40 @@
+{
+  "name": "voznota-bot",
+  "version": "1.0.0",
+  "description": "VozNota Google Meet bot — joins meetings and captures audio for Amazon Transcribe (pt-BR)",
+  "type": "module",
+  "main": "dist/runBot.js",
+  "scripts": {
+    "build": "tsc",
+    "dev": "node --loader ts-node/esm src/runBot.ts",
+    "server": "node dist/server.js",
+    "dev:server": "node --loader ts-node/esm src/server.ts",
+    "prisma:generate": "prisma generate",
+    "start": "node dist/runBot.js",
+    "generate-auth": "node scripts/generate-auth.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-transcribe-streaming": "^3.0.0",
+    "@aws-sdk/client-bedrock-runtime": "^3.0.0",
+    "@prisma/client": "^5.0.0",
+    "playwright": "^1.40.0",
+    "playwright-extra": "^4.3.6",
+    "puppeteer-extra-plugin-stealth": "^2.11.2",
+    "ws": "^8.14.2",
+    "express": "^4.18.2",
+    "dockerode": "^4.0.0",
+    "uuid": "^9.0.0",
+    "dotenv": "^16.0.0",
+    "googleapis": "^140.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/ws": "^8.5.5",
+    "@types/express": "^4.17.17",
+    "@types/dockerode": "^3.3.19",
+    "@types/uuid": "^9.0.0",
+    "typescript": "^5.0.0",
+    "ts-node": "^10.9.1",
+    "prisma": "^5.0.0"
+  }
+}

@@ -1,0 +1,36 @@
+version: "3.9"
+
+services:
+  # Bot launcher API
+  launcher:
+    build:
+      context: .
+      dockerfile: Dockerfile.launcher
+    ports:
+      - "3002:3002"
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - AWS_REGION=us-east-1
+      - BOT_IMAGE=voznota-bot
+      - BOT_AUDIO_WS_URL=${BOT_AUDIO_WS_URL}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock  # spawn bot containers
+    depends_on:
+      - postgres
+
+  # PostgreSQL
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: voznota
+      POSTGRES_USER: voznota
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+volumes:
+  pgdata:
