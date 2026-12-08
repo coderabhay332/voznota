@@ -28,7 +28,12 @@ const MEETING_ID = process.env.MEETING_ID!;
 const BOT_AUDIO_WS_URL = process.env.BOT_AUDIO_WS_URL!; // wss://api.voznota.com.br/bot-audio
 const BOT_CONTROL_URL = process.env.BOT_CONTROL_URL!; // URL interna do lançador
 const BOT_SESSION_TOKEN = process.env.BOT_SESSION_TOKEN!; // credencial só desta reunião
+// In ECS mode, auth.json is delivered as base64 env var and written to tmpfs at startup
 const AUTH_FILE = process.env.AUTH_FILE || "/app/auth.json";
+if (process.env.GOOGLE_AUTH_JSON_B64 && AUTH_FILE) {
+  const { writeFileSync } = await import("node:fs");
+  writeFileSync(AUTH_FILE, Buffer.from(process.env.GOOGLE_AUTH_JSON_B64, "base64").toString("utf8"));
+}
 const BOT_DISPLAY_NAME = "VozNota"; // shown in Meet participant list
 const MAX_MEETING_DURATION_MS =
   Math.min(Number(process.env.MEETING_LEN_MINUTES) || 100, 100) * 60 * 1000; // máx. 100 min (igual ao Otter)
