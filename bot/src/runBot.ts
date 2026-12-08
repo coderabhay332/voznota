@@ -28,13 +28,7 @@ const MEETING_ID = process.env.MEETING_ID!;
 const BOT_AUDIO_WS_URL = process.env.BOT_AUDIO_WS_URL!; // wss://api.voznota.com.br/bot-audio
 const BOT_CONTROL_URL = process.env.BOT_CONTROL_URL!; // URL interna do lançador
 const BOT_SESSION_TOKEN = process.env.BOT_SESSION_TOKEN!; // credencial só desta reunião
-// In ECS mode, auth.json is delivered as base64 env var and written to tmpfs at startup
-const AUTH_FILE = process.env.AUTH_FILE || "/app/auth.json";
-if (process.env.GOOGLE_AUTH_JSON_B64 && AUTH_FILE) {
-  const { writeFileSync } = await import("node:fs");
-  writeFileSync(AUTH_FILE, Buffer.from(process.env.GOOGLE_AUTH_JSON_B64, "base64").toString("utf8"));
-}
-const BOT_DISPLAY_NAME = "VozNota"; // shown in Meet participant list
+const BOT_DISPLAY_NAME = process.env.BOT_DISPLAY_NAME || "VozNota"; // shown in Meet participant list
 const MAX_MEETING_DURATION_MS =
   Math.min(Number(process.env.MEETING_LEN_MINUTES) || 100, 100) * 60 * 1000; // máx. 100 min (igual ao Otter)
 
@@ -45,6 +39,8 @@ const SELECTORS = {
   speakerName: ".NWpY1d, .xoMHSc",
   // Caption text
   captionText: "[aria-live]",
+  // Guest name input — shown when joining without a Google account
+  nameInput: 'input[placeholder*="name"], input[placeholder*="nome"], input[aria-label*="name"], input[aria-label*="nome"]',
   // Join buttons (Meet shows different ones depending on state)
   joinNow: 'button[data-promo-anchor-id="join-now"]',
   askToJoin: 'button[data-promo-anchor-id="ask-to-join"]',
@@ -55,6 +51,13 @@ const SELECTORS = {
   // In-meeting signals
   leaveCall: 'button[aria-label*="Leave call"], button[aria-label*="Sair"]',
   rejectedBanner: 'text="Your request to join was denied"',
+  // Waiting room — bot is knocking, waiting for host to admit
+  waitingRoom: [
+    'text="Waiting to be let in"',
+    'text="Aguardando para entrar"',
+    'text="Asking to join"',
+    'text="Pedindo para entrar"',
+  ],
 };
 
 /** Reporta o status ao lançador (o container não tem acesso ao banco). Tenta 3 vezes. */
@@ -105,16 +108,12 @@ export async function runBot() {
     ],
   });
 
-  // Load persistent Google session cookies (auth.json)
-  // This avoids fresh login detection — same technique as OtterPilot
-  // Generate auth.json via scripts/generate-auth.js
+  // No storageState — joining as guest, no Google account needed.
+  // This matches how OtterPilot works: guest join, host admits from waiting room.
   const context = await browser.newContext({
-    storageState: AUTH_FILE,
-    // Set display name used in Meet
-    // Note: Meet uses Google account name, not a param — set it in the Google account
     permissions: ["microphone", "camera"],
-    userAgent:
-      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    // Randomise user-agent slightly per session so each bot looks like a different browser
+    userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/12${Math.floor(Math.random()*5)}.0.0.0 Safari/537.36`,
   });
 
   const page = await context.newPage();
@@ -139,29 +138,97 @@ export async function runBot() {
 }
 
 /**
- * Join the Google Meet meeting.
- * Handles all join button variants (Join now / Ask to join / Continue without).
+ * Join the Google Meet meeting as a guest (no Google account).
+ * Flow:
+ *   1. Navigate to Meet URL → Google shows a name input for guests
+ *   2. Fill in BOT_DISPLAY_NAME
+ *   3. Turn off mic and camera
+ *   4. Click "Ask to join" / "Join now"
+ *   5. Wait in waiting room until host admits (or timeout/denied)
+ *   6. Confirm we're inside (Leave call button visible)
  */
 async function joinMeeting(page: Page, meetingUrl: string): Promise<void> {
   console.log("[VozNota Bot] Navigating to meeting...");
   await page.goto(meetingUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
 
-  // Turn off mic and camera before joining
-  // (prevents "you have mic on" warning and avoids sending audio back to meeting)
+  // Step 1: Fill guest name — Meet shows this before the join button when not signed in
+  await fillGuestName(page);
+
+  // Step 2: Turn off mic and camera
   await turnOffMicAndCamera(page);
 
-  // Try all join button variants
-  const joined = await tryJoinButtons(page);
-  if (!joined) {
+  // Step 3: Click the join/ask-to-join button
+  const clicked = await tryJoinButtons(page);
+  if (!clicked) {
     throw new Error("Could not find any join button after 30 seconds");
   }
 
-  // Wait for Leave call button = confirmed inside meeting
-  console.log("[VozNota Bot] Waiting to confirm in meeting...");
-  await page.waitForSelector(SELECTORS.leaveCall, { timeout: 60000 });
-  console.log("[VozNota Bot] ✅ Successfully joined meeting");
+  // Step 4: Wait in the waiting room until admitted (up to 5 minutes)
+  console.log("[VozNota Bot] ⏳ Waiting room — waiting for host to admit...");
+  const admitted = await waitForAdmission(page);
+  if (!admitted) {
+    throw new Error("Not admitted by host within 5 minutes or request was denied");
+  }
 
+  console.log("[VozNota Bot] ✅ Successfully joined meeting");
   await reportStatus("in_meeting");
+}
+
+/**
+ * Fill the guest name field that Meet shows when you're not signed into Google.
+ * This sets the display name visible to all participants (e.g. "VozNota 🎙️").
+ */
+async function fillGuestName(page: Page): Promise<void> {
+  try {
+    const nameInput = page.locator(SELECTORS.nameInput).first();
+    if (await nameInput.isVisible({ timeout: 5000 })) {
+      await nameInput.click();
+      await nameInput.fill("");
+      await nameInput.type(BOT_DISPLAY_NAME, { delay: 50 }); // human-like typing speed
+      console.log(`[VozNota Bot] Filled guest name: "${BOT_DISPLAY_NAME}"`);
+    }
+  } catch {
+    // Name field not found — might already be signed in as guest from a prior page load
+  }
+}
+
+/**
+ * Wait until either:
+ *   - The Leave call button appears (we're in the meeting — host admitted us), OR
+ *   - A denial message appears (host rejected), OR
+ *   - Timeout (5 minutes)
+ *
+ * Returns true if admitted, false if denied/timed out.
+ */
+async function waitForAdmission(page: Page): Promise<boolean> {
+  const ADMISSION_TIMEOUT_MS = 5 * 60 * 1000; // 5 minutes
+  const deadline = Date.now() + ADMISSION_TIMEOUT_MS;
+
+  while (Date.now() < deadline && !page.isClosed()) {
+    // Check if we're in the meeting
+    if ((await page.locator(SELECTORS.leaveCall).count().catch(() => 0)) > 0) {
+      return true;
+    }
+
+    // Check if denied
+    const denied = await page.locator(SELECTORS.rejectedBanner).isVisible({ timeout: 500 }).catch(() => false);
+    if (denied) {
+      console.log("[VozNota Bot] ❌ Join request was denied by host");
+      return false;
+    }
+
+    // Still in waiting room — log it every 30s so we know it's alive
+    for (const sel of SELECTORS.waitingRoom) {
+      if (await page.locator(sel).isVisible({ timeout: 500 }).catch(() => false)) {
+        console.log("[VozNota Bot] Still in waiting room...");
+        break;
+      }
+    }
+
+    await page.waitForTimeout(3000);
+  }
+
+  return false;
 }
 
 async function turnOffMicAndCamera(page: Page): Promise<void> {

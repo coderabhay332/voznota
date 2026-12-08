@@ -29,17 +29,12 @@ const TASK_DEF     = process.env.BOT_TASK_DEFINITION ?? "voznota-bot";
 const BOT_SUBNETS  = (process.env.BOT_SUBNETS ?? "").split(",").filter(Boolean);
 const BOT_SG       = process.env.BOT_SECURITY_GROUP ?? "";
 
-// Google bot account pool: ARNs do Secrets Manager separados por vírgula
-// Cada secret: { "email": "...", "auth_json_b64": "<base64 do auth.json>" }
-const BOT_ACCOUNT_ARNS = (process.env.GOOGLE_BOT_ACCOUNT_ARNS ?? "").split(",").filter(Boolean);
-
 // Docker config (usado somente em modo Docker)
 const BOT_IMAGE     = process.env.BOT_IMAGE || "voznota-bot";
 const MEET_URL_RE   = /^https:\/\/meet\.google\.com\/[a-z0-9-]+(\?[^\s]*)?$/i;
 const MEETING_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-// Contador round-robin para o pool de contas (por instância do launcher)
-let accountIdx = 0;
+// Contador round-robin removido — sem pool de contas (guest join não precisa)
 
 /** Map meetingId → ECS task ARN (para StopTask) */
 const ecsTaskArns = new Map<string, string>();
@@ -62,6 +57,7 @@ export interface StartSessionParams {
   userId?: string;
   calendarMeetingId?: string;
   meetingLenMinutes?: number;
+  botDisplayName?: string; // what participants see in the meeting — defaults to "VozNota 🎙️"
 }
 
 /** Cria a sessão no banco e lança o bot (ECS ou Docker). Retorna o meetingId. */
@@ -96,29 +92,9 @@ export async function startBotSession(params: StartSessionParams): Promise<strin
 // ECS dispatch — produção
 // ---------------------------------------------------------------------------
 async function startBotECS(meetingId: string, params: StartSessionParams): Promise<void> {
-  // Importação lazy — SDK não precisa estar instalado no modo Docker
   const { ECSClient, RunTaskCommand } = await import("@aws-sdk/client-ecs");
-  const { SecretsManagerClient, GetSecretValueCommand } = await import("@aws-sdk/client-secrets-manager");
 
   const ecsClient = new ECSClient({ region: AWS_REGION });
-  const smClient  = new SecretsManagerClient({ region: AWS_REGION });
-
-  if (BOT_ACCOUNT_ARNS.length === 0) {
-    throw new Error("GOOGLE_BOT_ACCOUNT_ARNS não configurado");
-  }
-
-  // Sorteia conta do pool round-robin
-  const arn        = BOT_ACCOUNT_ARNS[accountIdx % BOT_ACCOUNT_ARNS.length];
-  accountIdx++;
-  const secretResp = await smClient.send(new GetSecretValueCommand({ SecretId: arn }));
-  const account    = JSON.parse(secretResp.SecretString ?? "{}") as {
-    email: string;
-    auth_json_b64: string;
-  };
-
-  if (!account.auth_json_b64 || !account.email) {
-    throw new Error(`Conta bot mal configurada no secret ${arn}`);
-  }
 
   const token = sessionToken(API_KEY, meetingId);
   const len   = Math.min(Math.max(Math.floor(params.meetingLenMinutes ?? 100), 1), 100);
@@ -148,13 +124,11 @@ async function startBotECS(meetingId: string, params: StartSessionParams): Promi
           { name: "MEETING_URL",           value: params.confUrl },
           { name: "MEETING_ID",            value: meetingId },
           { name: "BOT_AUDIO_WS_URL",      value: BOT_AUDIO_WS },
-          { name: "AUTH_FILE",             value: "/tmp/auth.json" },
           { name: "MEETING_LEN_MINUTES",   value: String(len) },
           { name: "BOT_CONTROL_URL",       value: BOT_CTRL_URL },
           { name: "BOT_SESSION_TOKEN",     value: token },
-          // auth.json entregue inline como base64 — bot grava em /tmp/auth.json na inicialização
-          { name: "GOOGLE_AUTH_JSON_B64",  value: account.auth_json_b64 },
-          { name: "GOOGLE_BOT_EMAIL",      value: account.email },
+          // Display name shown to meeting participants
+          { name: "BOT_DISPLAY_NAME",      value: params.botDisplayName ?? "VozNota 🎙️" },
         ],
       }],
     },
@@ -218,6 +192,7 @@ export async function launchBot(
       `MEETING_LEN_MINUTES=${len}`,
       `BOT_CONTROL_URL=${controlUrl}`,
       `BOT_SESSION_TOKEN=${sessionToken(apiKey, meetingId)}`,
+      `BOT_DISPLAY_NAME=${params.botDisplayName ?? "VozNota 🎙️"}`,
     ],
     HostConfig: {
       AutoRemove: true,
