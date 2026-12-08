@@ -534,6 +534,7 @@ api.post(
         meeting_len: len,
         calendar_meeting_id,
         access_token: accessToken,
+        bot_display_name: `${user.name} Notas`,
       });
       await prisma.speech.create({
         data: {

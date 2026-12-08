@@ -30,6 +30,7 @@ export const launcher = {
     meeting_len?: number;
     calendar_meeting_id?: string;
     access_token?: string;
+    bot_display_name?: string;
   }) => call<{ meeting_id: string; status: string }>("POST", "/bot/start", p),
   stop: (meeting_id: string) => call<{ status: string }>("POST", "/bot/stop", { meeting_id }),
   settings: (p: Record<string, unknown>) => call<Record<string, unknown>>("POST", "/bot/settings", p),

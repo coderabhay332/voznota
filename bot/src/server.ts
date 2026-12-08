@@ -108,7 +108,7 @@ app.post(
 app.post(
   "/bot/start",
   asyncRoute(async (req, res) => {
-    const { conf_url, calendar_meeting_id, user_id, meeting_len, access_token } = req.body ?? {};
+    const { conf_url, calendar_meeting_id, user_id, meeting_len, access_token, bot_display_name } = req.body ?? {};
     if (typeof conf_url !== "string" || !isValidMeetUrl(conf_url)) {
       res.status(400).json({ error: "conf_url deve ser um link do Google Meet" });
       return;
@@ -130,6 +130,7 @@ app.post(
       userId: user_id ? String(user_id) : undefined,
       calendarMeetingId: calendar_meeting_id ? String(calendar_meeting_id) : undefined,
       meetingLenMinutes: Number(meeting_len) || undefined,
+      botDisplayName: bot_display_name ? String(bot_display_name) : undefined,
     });
     const session = await storage.getBotSession(meetingId);
     res.status(201).json({ meeting_id: meetingId, status: session?.status ?? "joining" });
