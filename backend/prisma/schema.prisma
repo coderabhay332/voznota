@@ -1,3 +1,4 @@
+// run: npx prisma generate && npx prisma db push
 // Schema do backend (PostgreSQL). Dono das migrations do banco compartilhado.
 // Os modelos do bot (BotSession ... UserSettings) são cópias idênticas de
 // bot/prisma/schema.prisma: o backend lê o mesmo banco que o bot grava.
@@ -21,9 +22,22 @@ model User {
   minutesUsed Int      @default(0)
   createdAt   DateTime @default(now())
 
-  speeches      Speech[]
-  integrations  Integration[]
-  subscriptions Subscription[]
+  profileImageUrl   String?
+  emailVerifiedAt   DateTime?
+  emailConfirmToken String? // hash SHA-256 do token de confirmação
+
+  speeches             Speech[]
+  integrations         Integration[]
+  subscriptions        Subscription[]
+  speakers             Speaker[]
+  customVocabulary     CustomVocabulary[]
+  folders              Folder[]
+  groupMemberships     GroupMember[]
+  deviceTokens         DeviceToken[]
+  devices              Device[]
+  notificationSettings NotificationSettings?
+  calendarTriggerWords CalendarTriggerWords?
+  dismissedFeedCards   DismissedFeedCard[]
 
   @@map("users")
 }
@@ -41,9 +55,18 @@ model Speech {
   calendarMeetingId String?
   createdAt         DateTime @default(now())
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folderId     String?
+  readAt       DateTime?
+  imageUrl     String?
+  editToken    String? // trava de edição da transcrição
+  editLockedAt DateTime?
+
+  user    User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  folder  Folder?        @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  shares  SharedSpeech[]
 
   @@index([userId, createdAt])
+  @@index([folderId])
   @@map("speeches")
 }
 
@@ -71,6 +94,12 @@ model Subscription {
   status           String    @default("pending")
   startDate        DateTime  @default(now())
   endDate          DateTime?
+
+  // Google Play (plan_subscribe_android)
+  orderId       String? @unique
+  packageName   String?
+  productId     String?
+  purchaseToken String?
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -151,4 +180,156 @@ model UserSettings {
   updatedAt         DateTime @updatedAt
 
   @@map("user_settings")
+}
+
+// ---- Modelos da API estendida ----
+
+model Speaker {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("speakers")
+}
+
+model CustomVocabulary {
+  id        String   @id @default(uuid())
+  userId    String
+  word      String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, word])
+  @@map("custom_vocabulary")
+}
+
+model Folder {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  speeches Speech[]
+
+  @@index([userId])
+  @@map("folders")
+}
+
+model Group {
+  id        String   @id @default(uuid())
+  name      String
+  createdAt DateTime @default(now())
+
+  members GroupMember[]
+
+  @@map("groups")
+}
+
+// role: owner | member
+model GroupMember {
+  groupId String
+  userId  String
+  role    String @default("member")
+
+  group Group @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([groupId, userId])
+  @@index([userId])
+  @@map("group_members")
+}
+
+// shareType: view | edit
+model SharedSpeech {
+  id         String   @id @default(uuid())
+  speechId   String
+  shareToken String   @unique
+  shareType  String   @default("view")
+  emails     String[]
+  createdAt  DateTime @default(now())
+
+  speech Speech @relation(fields: [speechId], references: [id], onDelete: Cascade)
+
+  @@index([speechId])
+  @@map("shared_speeches")
+}
+
+// meetingId == Speech.otid
+model TranscriptRating {
+  id        String   @id @default(uuid())
+  meetingId String
+  userId    String
+  rating    Int
+  feedback  String?
+  createdAt DateTime @default(now())
+
+  @@unique([meetingId, userId])
+  @@map("transcript_ratings")
+}
+
+// platform: android | ios
+model DeviceToken {
+  id        String   @id @default(uuid())
+  userId    String
+  pushToken String   @unique
+  platform  String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+model Device {
+  id         String   @id @default(uuid())
+  userId     String
+  deviceId   String
+  platform   String
+  appVersion String
+  updatedAt  DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, deviceId])
+  @@map("devices")
+}
+
+model NotificationSettings {
+  id           String  @id @default(uuid())
+  userId       String  @unique
+  emailSummary Boolean @default(true)
+  emailShare   Boolean @default(true)
+  pushShare    Boolean @default(true)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_settings")
+}
+
+model CalendarTriggerWords {
+  id     String @id @default(uuid())
+  userId String @unique
+  words  Json
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("calendar_trigger_words")
+}
+
+model DismissedFeedCard {
+  userId    String
+  cardId    String
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, cardId])
+  @@map("dismissed_feed_cards")
 }
